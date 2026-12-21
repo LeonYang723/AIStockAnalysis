@@ -424,34 +424,102 @@ def main():
     except Exception as e:
         print(f"美股新聞抓取或翻譯失敗(不影響其他功能): {e}")
 
+    # 讀取上一次成功的清單，避免 FinMind 暫時失效時清空網站。
+    manifest_path = os.path.join(OUTPUT_DIR_ABS, "manifest.json")
+    previous_stocks = []
+    previous_names = {}
+    try:
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                previous = json.load(f)
+            if isinstance(previous, dict):
+                previous_stocks = [str(s) for s in previous.get("stocks", [])]
+                previous_names = previous.get("stock_names", {}) or {}
+                if not isinstance(previous_names, dict):
+                    previous_names = {}
+    except (OSError, ValueError, TypeError) as e:
+        print(f"警告：無法讀取舊 manifest，將以現有個股 JSON 為準：{e}")
+
+    # 全量執行以 config.py 的 STOCK_LIST 為準；指定股票執行則保留既有清單。
+    requested_ids = list(dict.fromkeys(str(s) for s in stock_ids))
+    is_partial_run = len(sys.argv) > 1
+    allowed_ids = set(requested_ids)
+    if is_partial_run:
+        allowed_ids.update(previous_stocks)
+
     manifest = []
     manifest_names = {}
+    successful = []
+    failed = []
 
-    for stock_id in stock_ids:
+    for stock_id in requested_ids:
         print(f"抓取並計算 {stock_id} ...")
-        stock_name = name_map.get(stock_id)
+        stock_name = name_map.get(stock_id) or previous_names.get(stock_id)
         try:
             data = build_one(stock_id, token=token, stock_name=stock_name, market_df=market_df)
+            # 必須有股價資料才視為成功；不讓空資料覆蓋原有 JSON。
+            if not data.get("price"):
+                raise ValueError("沒有有效股價資料")
         except Exception as e:
-            print(f"  跳過 {stock_id},失敗原因: {e}")
+            failed.append(stock_id)
+            print(f"  更新失敗 {stock_id}，嘗試保留舊資料：{e}")
             continue
 
         out_path = os.path.join(OUTPUT_DIR_ABS, f"{stock_id}.json")
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         print(f"  已輸出: {out_path} ({len(data['price'])} 筆)")
-        manifest.append(stock_id)
-        manifest_names[stock_id] = stock_name
+        successful.append(stock_id)
 
-    # 輸出股票清單索引,前端下拉選單會讀這個
-    manifest_path = os.path.join(OUTPUT_DIR_ABS, "manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "stocks": manifest,
-            "stock_names": manifest_names,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }, f, ensure_ascii=False)
-    print(f"已輸出股票清單索引: {manifest_path}")
+    # 全部股票更新失敗：不改寫 manifest，並以非零狀態結束。
+    # GitHub Actions 因此不會進入後續的 git commit/push 步驟。
+    if not successful:
+        raise RuntimeError(
+            f"所有 {len(requested_ids)} 支股票更新失敗；保留原本 manifest.json，"
+            "本次 GitHub Actions 標記失敗以避免發布空股票清單。"
+        )
+
+    # 保留仍在追蹤清單中、且已經有有效舊 JSON 的股票。
+    # 只指定部分股票執行時，也要保留其他原本顯示的股票。
+    ordered_ids = (previous_stocks + requested_ids) if is_partial_run else requested_ids
+    for stock_id in dict.fromkeys(ordered_ids):
+        if stock_id not in allowed_ids:
+            continue
+        out_path = os.path.join(OUTPUT_DIR_ABS, f"{stock_id}.json")
+        if not os.path.isfile(out_path):
+            print(f"  {stock_id} 尚無個股 JSON，暫不加入網站清單")
+            continue
+        try:
+            with open(out_path, "r", encoding="utf-8") as f:
+                existing_data = json.load(f)
+            if not isinstance(existing_data, dict) or not existing_data.get("price"):
+                print(f"  {stock_id} 的 JSON 沒有有效股價，暫不加入網站清單")
+                continue
+        except (OSError, ValueError, TypeError) as e:
+            print(f"  {stock_id} 的舊 JSON 無法讀取，暫不加入網站清單：{e}")
+            continue
+        manifest.append(stock_id)
+        manifest_names[stock_id] = (
+            name_map.get(stock_id)
+            or previous_names.get(stock_id)
+            or existing_data.get("stock_name")
+            or stock_id
+        )
+
+    # 先寫暫存檔，再原子替換，避免寫到一半產生損壞的 manifest。
+    new_manifest = {
+        "stocks": manifest,
+        "stock_names": manifest_names,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    temp_path = manifest_path + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(new_manifest, f, ensure_ascii=False)
+    os.replace(temp_path, manifest_path)
+    print(f"已輸出股票清單索引：{manifest_path}")
+    print(f"本次成功 {len(successful)} 支，失敗 {len(failed)} 支，網站保留 {len(manifest)} 支")
+    if failed:
+        print(f"更新失敗股票（保留既有有效 JSON）：{', '.join(failed)}")
 
 
 if __name__ == "__main__":
