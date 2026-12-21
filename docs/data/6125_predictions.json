@@ -1,0 +1,1 @@
+[{"predict_date": "2026-12-21", "predicted_direction": "down", "up_pct": 49.6, "down_pct": 50.4, "state_label": "RSI中性 + 均線盤整", "match_level": "rsi_and_ma", "target_date": null, "actual_direction": null, "correct": null, "resolved": false}]
