@@ -2,10 +2,76 @@
 
 import requests
 import pandas as pd
+import os
+import json
+import hashlib
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# GitHub Actions 每次執行是新機器，因此快取必須存放在會被 git add docs/data 提交的目錄。
+_CACHE_DIR = Path(__file__).resolve().parents[1] / "docs" / "data" / "api_cache"
+
+
+def _cache_path(dataset, data_id, start_date, end_date):
+    key = json.dumps([dataset, str(data_id), str(start_date), str(end_date)], ensure_ascii=False)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+    return _CACHE_DIR / f"{dataset}_{digest}.json"
+
+
+def _load_cache(path, max_age_hours=None):
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict) or not isinstance(obj.get("data"), list):
+            return None
+        if max_age_hours is not None:
+            stamp = datetime.fromisoformat(obj["cached_at"])
+            if datetime.now(timezone.utc) - stamp > timedelta(hours=max_age_hours):
+                return None
+        return obj["data"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_cache(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"cached_at": datetime.now(timezone.utc).isoformat(), "data": data}, f, ensure_ascii=False)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _get_api_data(params, token, timeout=30):
+    params = dict(params)
+    use_token = token or FINMIND_TOKEN
+    if use_token:
+        params["token"] = use_token
+    resp = requests.get(FINMIND_API_URL, params=params, timeout=timeout)
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("status") != 200:
+        raise RuntimeError(f"FinMind API 錯誤: {payload.get('msg')}")
+    return payload.get("data", [])
 from config import FINMIND_API_URL, FINMIND_TOKEN
 
 
 def _fetch(dataset: str, data_id: str, start_date: str, end_date: str, token: str = None) -> pd.DataFrame:
+    # 財報為季更新資料，依當日快取，避免一天四次重抓三份報表。
+    if dataset in {"TaiwanStockFinancialStatements", "TaiwanStockBalanceSheet", "TaiwanStockCashFlowsStatement"}:
+        cache_key = _cache_path(dataset, data_id, start_date, end_date)
+        cached = _load_cache(cache_key, max_age_hours=24)
+        if cached is not None:
+            if not cached:
+                raise ValueError(f"查無資料: dataset={dataset}, data_id={data_id}")
+            return pd.DataFrame(cached)
+    else:
+        cache_key = None
+
     params = {
         "dataset": dataset,
         "data_id": data_id,
@@ -24,6 +90,8 @@ def _fetch(dataset: str, data_id: str, start_date: str, end_date: str, token: st
         raise RuntimeError(f"FinMind API 錯誤: {payload.get('msg')}")
 
     df = pd.DataFrame(payload["data"])
+    if cache_key is not None and not df.empty:
+        _save_cache(cache_key, payload["data"])
     if df.empty:
         raise ValueError(f"查無資料: dataset={dataset}, data_id={data_id}")
     return df
@@ -39,28 +107,15 @@ def get_stock_price(stock_id: str, start_date: str, end_date: str, token: str = 
 
 
 def get_stock_names(token: str = None) -> dict:
-    """
-    取得「股票代碼 -> 公司名稱」對照表(TaiwanStockInfo 是靜態參考表,
-    一次抓全市場即可,不需要 data_id 也不需要日期區間)。
-    回傳: {"2330": "台積電", "2317": "鴻海", ...}
-    """
-    params = {"dataset": "TaiwanStockInfo"}
-    use_token = token or FINMIND_TOKEN
-    if use_token:
-        params["token"] = use_token
-
-    resp = requests.get(FINMIND_API_URL, params=params, timeout=20)
-    resp.raise_for_status()
-    payload = resp.json()
-
-    if payload.get("status") != 200:
-        raise RuntimeError(f"FinMind API 錯誤: {payload.get('msg')}")
-
-    df = pd.DataFrame(payload["data"])
-    if df.empty:
-        raise ValueError("查無 TaiwanStockInfo 資料")
-
-    # 同一股票代碼可能因為市場別(上市/上櫃)重複列出,取第一筆即可
+    """股票名稱靜態資料，每 7 天更新一次。"""
+    path = _cache_path("TaiwanStockInfo", "ALL", "", "")
+    data = _load_cache(path, max_age_hours=24 * 7)
+    if data is None:
+        data = _get_api_data({"dataset": "TaiwanStockInfo"}, token, timeout=20)
+        if not data:
+            raise ValueError("查無 TaiwanStockInfo 資料")
+        _save_cache(path, data)
+    df = pd.DataFrame(data)
     df = df.drop_duplicates(subset="stock_id", keep="first")
     return dict(zip(df["stock_id"], df["stock_name"]))
 
@@ -227,47 +282,36 @@ def get_cash_flow(stock_id: str, start_date: str, end_date: str, token: str = No
 
 
 def get_stock_news(stock_id: str, start_date: str, end_date: str, token: str = None) -> pd.DataFrame:
-    """
-    取得個股相關新聞。
-
-    注意:FinMind官方文件註明這個資料集是「單日一次請求」(Single day per request),
-    不能像其他資料集一樣帶 start_date+end_date 抓一段區間,只能傳單一日期(參數名稱是
-    start_date,但每次只會回傳那一天的新聞)。所以這裡對日期區間內的每一天各呼叫一次API,
-    再把結果合併起來。
-
-    回傳欄位: date, title, source, link,依日期由新到舊排序。
-    """
+    """逐日查詢新聞：歷史日期快取 30 天；今天每次更新重新抓取。"""
     dates = pd.date_range(start=start_date, end=end_date)
     frames = []
-
+    today = datetime.now().date()
     for d in dates:
         d_str = d.strftime("%Y-%m-%d")
-        params = {"dataset": "TaiwanStockNews", "data_id": stock_id, "start_date": d_str}
-        use_token = token or FINMIND_TOKEN
-        if use_token:
-            params["token"] = use_token
-
-        try:
-            resp = requests.get(FINMIND_API_URL, params=params, timeout=25)
-            resp.raise_for_status()
-            payload = resp.json()
-            if payload.get("status") == 200 and payload.get("data"):
-                frames.append(pd.DataFrame(payload["data"]))
-            elif payload.get("status") != 200:
-                print(f"    [新聞] {stock_id} {d_str} 該日查詢失敗: {payload.get('msg')}")
-        except Exception as e:
-            # 單一天抓取失敗就跳過,不要讓整批新聞抓取因為某一天出錯而全部失敗,
-            # 但要印出來,不然像2330這種新聞量大的熱門股如果常態性某幾天失敗會很難察覺
-            print(f"    [新聞] {stock_id} {d_str} 該日查詢例外: {e}")
-            continue
-
+        path = _cache_path("TaiwanStockNews", stock_id, d_str, d_str)
+        # 過去的新聞可能延遲補登，最近兩天每 6 小時重新查詢；更早日期不重複請求。
+        age = (today - d.date()).days
+        ttl = 0 if age <= 0 else (6 if age <= 2 else None)
+        data = _load_cache(path, max_age_hours=ttl)
+        if data is None:
+            try:
+                data = _get_api_data({
+                    "dataset": "TaiwanStockNews", "data_id": stock_id,
+                    "start_date": d_str,
+                }, token, timeout=25)
+                _save_cache(path, data)  # 空結果也快取，避免反覆查詢沒有新聞的日期
+            except Exception as e:
+                print(f"    [新聞] {stock_id} {d_str} 查詢失敗: {e}")
+                data = _load_cache(path)  # 失敗時使用舊快取，不覆蓋
+                if data is None:
+                    continue
+        if data:
+            frames.append(pd.DataFrame(data))
     if not frames:
         raise ValueError(f"查無新聞資料: stock_id={stock_id}")
-
     df = pd.concat(frames, ignore_index=True)
     df["date"] = pd.to_datetime(df["date"])
     df = df.sort_values("date", ascending=False).reset_index(drop=True)
-    # 同一則新聞有時會重複出現,依標題+連結去重
     df = df.drop_duplicates(subset=["title", "link"], keep="first")
     return df[["date", "title", "source", "link"]]
 
