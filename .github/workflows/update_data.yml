@@ -2,13 +2,6 @@
 name: Update Stock Data
 
 on:
-  schedule:
-    # 台灣時間 14:00
-    - cron: "0 6 * * 1-5"
-    # 台灣時間 22:00
-    - cron: "0 14 * * 1-5"
-    # 台灣時間 23:00
-    - cron: "0 15 * * 1-5"
   workflow_dispatch: {}
 
 permissions:
