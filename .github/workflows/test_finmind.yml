@@ -1,0 +1,63 @@
+
+name: Test FinMind API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-api:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test FinMind authentication and stock price
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+
+          token = os.environ.get("FINMIND_TOKEN", "").strip()
+          print("GitHub Token 是否存在:", bool(token))
+
+          if not token:
+              raise SystemExit("FINMIND_TOKEN 未設定")
+
+          url = "https://api.finmindtrade.com/api/v4/data"
+
+          tests = [
+              ("股票名稱", {
+                  "dataset": "TaiwanStockInfo"
+              }),
+              ("台積電股價", {
+                  "dataset": "TaiwanStockPrice",
+                  "data_id": "2330",
+                  "start_date": "2026-12-01",
+                  "end_date": "2026-12-05"
+              }),
+          ]
+
+          for name, params in tests:
+              print(f"\n測試：{name}")
+              try:
+                  response = requests.get(
+                      url,
+                      params=params,
+                      headers={"Authorization": f"Bearer {token}"},
+                      timeout=20
+                  )
+
+                  print("HTTP 狀態碼:", response.status_code)
+                  try:
+                      result = response.json()
+                      print("API 回傳訊息:", str(result.get("msg", ""))[:300])
+                      print("資料筆數:", len(result.get("data", [])))
+                  except ValueError:
+                      print("回應內容:", response.text[:300])
+
+              except requests.RequestException as exc:
+                  print("連線失敗:", type(exc).__name__)
+
+          PY
