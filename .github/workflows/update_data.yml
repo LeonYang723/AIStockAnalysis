@@ -1,24 +1,33 @@
+
 name: Update Stock Data
 
 on:
   schedule:
-    # 台灣時間 14:00 (UTC 06:00),收盤後第一次更新
+    # 台灣時間 14:00
     - cron: "0 6 * * 1-5"
-    # 台灣時間 22:00 (UTC 14:00),第二次更新(可以補到當天較晚公布的新聞/籌碼資料)
+    # 台灣時間 22:00
     - cron: "0 14 * * 1-5"
-    # 台灣時間 23:00 (UTC 15:00),第三次更新
+    # 台灣時間 23:00
     - cron: "0 15 * * 1-5"
-  workflow_dispatch: {}   # 允許手動在GitHub網頁上點按鈕觸發
+  workflow_dispatch: {}
 
 permissions:
   contents: write
 
+# 避免多個資料更新工作流程同時執行
+concurrency:
+  group: ai-stock-data-update
+  cancel-in-progress: false
+
 jobs:
   update-data:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -37,7 +46,16 @@ jobs:
       - name: Commit and push updated data
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add docs/data
-          git diff --staged --quiet && echo "無資料變動" || git commit -m "自動更新股票資料 $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git push
+
+          if git diff --cached --quiet; then
+            echo "沒有新資料需要提交"
+            exit 0
+          fi
+
+          git commit -m "自動更新股票資料 $(date -u +'%Y-%m-%d %H:%M UTC')"
+
+          git pull --rebase origin main
+          git push origin HEAD:main
